@@ -41,24 +41,80 @@
 
 mod launch;
 mod reg;
+mod shadow;
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use launch::{classify, BrowserInvocation, Launch};
 use serde_json::{json, Value};
 use usagi::handoff_pipe::{pipe_name, read_frame, write_frame, PipeClient};
 use usagi::Paths;
 
+/// Set by `handle` when the coordinator's expected host build differs
+/// from this process's exe: the pending reply is the last one this
+/// process serves, and `bridge` returns right after writing it so the
+/// browser respawns the registered (new) host.
+static EXIT_AFTER_REPLY: AtomicBool = AtomicBool::new(false);
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == shadow::SHADOW_FLAG) {
+        // Shadow child: the parent staged this copy and waits for the
+        // readiness line. Strip the internal flag, re-check the copy's
+        // self-path sanity (Jax P2), then serve.
+        let args: Vec<String> = args
+            .into_iter()
+            .filter(|a| a != shadow::SHADOW_FLAG)
+            .collect();
+        if let Ok(exe) = std::env::current_exe() {
+            if !shadow::self_path_sane(&exe) {
+                return;
+            }
+        }
+        match classify(&args) {
+            Launch::Bridge(invocation) => {
+                // Readiness (Jax P0): the parent hands the browser
+                // over only once this line lands on stderr.
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "{}", shadow::READY_LINE);
+                bridge(invocation);
+            }
+            Launch::Maintenance => std::process::exit(reg::run(&args)),
+            Launch::Reject => reject(),
+        }
+        return;
+    }
     match classify(&args) {
         Launch::Maintenance => std::process::exit(reg::run(&args)),
-        Launch::Reject => {
-            eprintln!("usage: UDM-host --register <chrome|firefox> <extension-id>");
-            eprintln!("       UDM-host --unregister <chrome|firefox>");
-            eprintln!("       UDM-host            (bridge mode, run by the browser)");
-            std::process::exit(2);
-        }
-        Launch::Bridge(invocation) => bridge(invocation),
+        Launch::Reject => reject(),
+        Launch::Bridge(invocation) => match shadow::hand_over_to_shadow(&args) {
+            Ok(true) => {}
+            Ok(false) => bridge(invocation),
+            Err(detail) => {
+                start_failed(&detail);
+                std::process::exit(1);
+            }
+        },
     }
+}
+
+fn reject() -> ! {
+    eprintln!("usage: UDM-host --register <chrome|firefox> <extension-id>");
+    eprintln!("       UDM-host --unregister <chrome|firefox>");
+    eprintln!("       UDM-host            (bridge mode, run by the browser)");
+    std::process::exit(2);
+}
+
+/// Surface a shadow start failure on the browser channel (Jax P0/P1):
+/// one framed HOST_START_FAILED, never a silent dead pipe.
+fn start_failed(detail: &str) {
+    if let Ok(paths) = Paths::discover() {
+        log(&paths, &format!("shadow start failed: {detail}"));
+    }
+    let frame = json!({"v": 1, "op": "host_start_failed", "status": "error", "code": "HOST_START_FAILED", "detail": detail});
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    let _ = write_frame(&mut lock, &frame);
 }
 
 /// Append one coarse diagnostic line to `<data>/handoff/host.log`.
@@ -157,6 +213,14 @@ fn handle(req: &Value, invocation: &Option<BrowserInvocation>) -> Value {
             return unavailable(op, tx);
         }
     }
+    if host_version_mismatch(&mut client) {
+        log(
+            &paths,
+            "coordinator expects a different host build; answering host_version_mismatch and exiting for a respawn",
+        );
+        EXIT_AFTER_REPLY.store(true, Ordering::SeqCst);
+        return json!({"v": 1, "op": op, "tx": tx, "status": "host_version_mismatch"});
+    }
     match client.request(req) {
         Ok(resp) => resp,
         Err(_) => {
@@ -180,5 +244,37 @@ fn bridge(invocation: Option<BrowserInvocation>) {
         if write_frame(&mut output, &resp).is_err() {
             return;
         }
+        if EXIT_AFTER_REPLY.load(Ordering::SeqCst) {
+            return;
+        }
     }
+}
+
+/// Ask the coordinator which host build it expects: the hello reply
+/// carries the SHA-256 of the host exe beside the app, recorded at app
+/// start. A shadow still running from before an update hashes
+/// differently; it must answer `host_version_mismatch` and exit so the
+/// browser respawns the registered (new) host instead of serving as a
+/// stale protocol peer (Jax P1). A reply without the field (dev or
+/// portable layouts with no sibling host exe) means no check.
+fn host_version_mismatch(client: &mut PipeClient) -> bool {
+    let hello = json!({"v": 1, "op": "hello"});
+    let Ok(resp) = client.request(&hello) else {
+        return false;
+    };
+    let Some(expected) = resp.get("host_sha256").and_then(Value::as_str) else {
+        return false;
+    };
+    own_sha256().is_some_and(|own| own != expected)
+}
+
+/// This process's own exe SHA-256, computed once.
+fn own_sha256() -> Option<String> {
+    static OWN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let bytes = std::fs::read(exe).ok()?;
+        Some(shadow::sha256_hex(&bytes))
+    })
+    .clone()
 }

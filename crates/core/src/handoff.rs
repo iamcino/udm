@@ -530,6 +530,27 @@ struct Inner {
     /// extension that never reports reads as older than the reporting
     /// build once its journal row shows a past connection.
     ext_versions: HashMap<String, String>,
+    /// The SHA-256 of the host executable this app shipped (beside the
+    /// app exe), recorded at coordinator start. The pipe hello reply
+    /// carries it so a stale pre-update host shadow can detect the
+    /// version skew, answer `host_version_mismatch`, and exit for a
+    /// respawn (installer/host package unit 1). Session-only.
+    host_sha256: Option<String>,
+}
+
+/// SHA-256 (lowercase hex) of the host executable beside the app
+/// executable in `exe_dir`, when it can be read. `None` covers dev and
+/// portable layouts with no sibling host exe; the version-skew check
+/// is skipped then.
+pub fn host_exe_sha256(exe_dir: &std::path::Path) -> Option<String> {
+    use sha2::Digest;
+    let bytes = std::fs::read(exe_dir.join("udm-host.exe")).ok()?;
+    let digest = sha2::Sha256::digest(&bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest.iter() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Some(out)
 }
 
 /// The single coordinator for one user/data-directory instance
@@ -561,6 +582,7 @@ impl Coordinator {
                 allowed_callers: config.allowed_callers,
                 expiry_notices: HashSet::new(),
                 ext_versions: HashMap::new(),
+                host_sha256: None,
             }),
             engine,
             clock,
@@ -1213,7 +1235,9 @@ impl Coordinator {
     pub fn note_ext_version(&self, caller: &str, version: &str) {
         tracing::debug!(caller, version, "handoff: extension version reported");
         let mut inner = self.inner.lock().expect("handoff lock poisoned");
-        inner.ext_versions.insert(caller.to_string(), version.to_string());
+        inner
+            .ext_versions
+            .insert(caller.to_string(), version.to_string());
     }
 
     /// The last version this caller reported this session, if any. An
@@ -1222,6 +1246,19 @@ impl Coordinator {
     pub fn reported_ext_version(&self, caller: &str) -> Option<String> {
         let inner = self.inner.lock().expect("handoff lock poisoned");
         inner.ext_versions.get(caller).cloned()
+    }
+
+    /// Record the host build this app expects (see
+    /// `Inner::host_sha256`). Set once at coordinator start.
+    pub fn set_host_sha256(&self, host_sha256: Option<String>) {
+        let mut inner = self.inner.lock().expect("handoff lock poisoned");
+        inner.host_sha256 = host_sha256;
+    }
+
+    /// The expected host build's SHA-256, when one was recorded.
+    pub fn host_sha256(&self) -> Option<String> {
+        let inner = self.inner.lock().expect("handoff lock poisoned");
+        inner.host_sha256.clone()
     }
 
     /// The transactions a user must be shown as needing recovery: the

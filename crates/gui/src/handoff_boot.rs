@@ -77,6 +77,15 @@ pub fn start(paths: &Paths, engine: Arc<Engine>) -> Option<Arc<Coordinator>> {
             return None;
         }
     };
+    // Record the host build this app expects on the pipe: the hello
+    // reply carries its hash, so a stale pre-update host shadow
+    // detects the skew and exits for a respawn (installer/host unit 1).
+    coordinator.set_host_sha256(
+        paths
+            .exe_dir
+            .as_deref()
+            .and_then(usagi::handoff::host_exe_sha256),
+    );
     let gui_coordinator = coordinator.clone();
     tracing::info!(
         callers = callers.len(),

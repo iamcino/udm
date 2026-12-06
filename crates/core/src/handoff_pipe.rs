@@ -109,7 +109,15 @@ fn dispatch(coordinator: &Coordinator, caller: &str, req: &Value) -> Value {
         }
     }
     if op == "hello" {
-        return json!({"v": 1, "op": "hello", "status": "ok"});
+        // The hello reply carries the host build the app expects, when
+        // one was recorded at startup: a stale pre-update host shadow
+        // compares it against its own exe hash and exits for a respawn
+        // on mismatch (installer/host package unit 1).
+        let mut reply = json!({"v": 1, "op": "hello", "status": "ok"});
+        if let Some(hash) = coordinator.host_sha256() {
+            reply["host_sha256"] = json!(hash);
+        }
+        return reply;
     }
     let bool_field = |name: &str| -> bool {
         req.get("confirm")
