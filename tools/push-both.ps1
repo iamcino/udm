@@ -1,14 +1,23 @@
-# push-both.ps1 - push a branch and all tags to both public remotes
-# (github: iamcino/udm, gitlab: cino-group/udm) and verify afterwards
-# that both hosts agree on the branch tip and on every tag.
+# push-both.ps1 - push a branch to both public remotes (the one
+# pointing at github.com: iamcino/udm, and the one pointing at
+# gitlab.com: cino-group/udm), sync any tags that are MISSING on a
+# remote, and verify afterwards that both hosts agree on the branch
+# tip and on the whole tag map.
 #
 # Usage: tools\push-both.ps1 [-Branch <name>] [-RemoteA <name>] [-RemoteB <name>]
 # Defaults: the current branch; the two remotes are resolved by URL
-# (the remote pointing at github.com and the one pointing at
-# gitlab.com), so the script works in any clone whatever the remotes
-# are named there. -RemoteA / -RemoteB override the resolution.
-# Exits 0 only when both remotes match exactly; any failed push or
-# any divergence aborts with a loud error and exit code 1.
+# (github.com / gitlab.com), so the script works in any clone
+# whatever the remotes are named there. -RemoteA / -RemoteB override
+# the resolution.
+#
+# Tag policy: an existing tag is NEVER overwritten. Only tags
+# missing on a remote are pushed there. The two remotes' tag maps
+# must end up identical to each other; a local tag whose target
+# differs from both remotes (the conversion-rewritten tags) is
+# reported as a warning, not a failure.
+#
+# Exits 0 only when both remotes match; any failed push or any
+# divergence between the remotes aborts with a loud error.
 # No secrets in this file: git uses the existing credential helpers.
 
 param(
@@ -58,6 +67,36 @@ function Get-RemoteRefs {
     return $map
 }
 
+function Get-LocalTags {
+    $map = @{}
+    $lines = & git show-ref --tags
+    if ($LASTEXITCODE -ne 0) {
+        return $map
+    }
+    foreach ($line in $lines) {
+        $parts = $line -split "\s+"
+        if ($parts.Length -ge 2) {
+            $map[$parts[1]] = $parts[0]
+        }
+    }
+    return $map
+}
+
+function Sync-MissingTags {
+    param([string]$Remote, [hashtable]$RemoteRefs, [hashtable]$LocalTags)
+    $missing = @()
+    foreach ($ref in $LocalTags.Keys) {
+        if (-not $RemoteRefs.ContainsKey($ref)) {
+            $missing += $ref
+        }
+    }
+    if ($missing.Count -gt 0) {
+        Write-Host "Pushing $($missing.Count) missing tag(s) to '$Remote': $($missing -join ', ')"
+        $args = @("push", $Remote) + $missing
+        Invoke-Git $args
+    }
+}
+
 if (-not $RemoteA) {
     $RemoteA = Get-RemoteByHost "github.com"
 }
@@ -73,11 +112,13 @@ if (-not $Branch) {
     $Branch = $Branch.Trim()
 }
 
-Write-Host "Pushing branch '$Branch' and all tags to '$RemoteA' and '$RemoteB'..."
+Write-Host "Pushing branch '$Branch' to '$RemoteA' and '$RemoteB'..."
 Invoke-Git @("push", $RemoteA, $Branch)
 Invoke-Git @("push", $RemoteB, $Branch)
-Invoke-Git @("push", $RemoteA, "--tags")
-Invoke-Git @("push", $RemoteB, "--tags")
+
+$localTags = Get-LocalTags
+Sync-MissingTags $RemoteA (Get-RemoteRefs $RemoteA) $localTags
+Sync-MissingTags $RemoteB (Get-RemoteRefs $RemoteB) $localTags
 
 Write-Host "Verifying both remotes agree..."
 $refsA = Get-RemoteRefs $RemoteA
@@ -93,16 +134,20 @@ if ($tipA -ne $tipB) {
     throw "DIVERGENCE: $branchRef tip differs - $RemoteA has $tipA, $RemoteB has $tipB"
 }
 
-$tagRefs = @($refsA.Keys | Where-Object { $_ -like "refs/tags/*" } | Sort-Object)
-foreach ($tag in $tagRefs) {
-    if ($refsB[$tag] -ne $refsA[$tag]) {
-        throw "DIVERGENCE: tag $tag differs - $RemoteA has $($refsA[$tag]), $RemoteB has $($refsB[$tag])"
-    }
-}
-foreach ($tag in @($refsB.Keys | Where-Object { $_ -like "refs/tags/*" })) {
-    if (-not $refsA.ContainsKey($tag)) {
-        throw "DIVERGENCE: tag $tag exists on $RemoteB only"
+$tagKeys = @{}
+foreach ($k in $refsA.Keys) { if ($k -like "refs/tags/*") { $tagKeys[$k] = $true } }
+foreach ($k in $refsB.Keys) { if ($k -like "refs/tags/*") { $tagKeys[$k] = $true } }
+foreach ($tag in $tagKeys.Keys) {
+    if ($refsA[$tag] -ne $refsB[$tag]) {
+        throw "DIVERGENCE: tag $tag differs between remotes - $RemoteA has $($refsA[$tag]), $RemoteB has $($refsB[$tag])"
     }
 }
 
-Write-Host "OK: $branchRef at $tipA on both remotes; $($tagRefs.Count) tag refs verified identical."
+foreach ($ref in $localTags.Keys) {
+    $remoteVal = $refsA[$ref]
+    if ($remoteVal -and $remoteVal -ne $localTags[$ref]) {
+        Write-Warning "local tag $ref points at $($localTags[$ref]) but both remotes carry $remoteVal (kept as-is; local tag not pushed)"
+    }
+}
+
+Write-Host "OK: $branchRef at $tipA on both remotes; $($tagKeys.Count) tag refs identical between remotes."
