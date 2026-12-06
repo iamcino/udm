@@ -42,11 +42,18 @@ ShowUninstDetails show
 
 ; Modern UI
 !include "MUI2.nsh"
+!include "LogicLib.nsh"
+!include "nsDialogs.nsh"
+
+; State for the uninstall full-removal opt-in (see un.DataPageCreate).
+Var RemoveAllData
+Var RemoveAllDataCheckbox
 !define MUI_ICON "..\..\crates\gui\assets\icon.ico"
 !define MUI_UNICON "..\..\crates\gui\assets\icon.ico"
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+UninstPage custom un.DataPageCreate un.DataPageLeave
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
@@ -57,9 +64,36 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "${APPNAME} installer (per-user, no admin)"
 VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 Cino - MIT OR Apache-2.0"
 
+Function un.DataPageCreate
+    nsDialogs::Create 1018
+    Pop $0
+    ${If} $0 == error
+        Abort
+    ${EndIf}
+    ${NSD_CreateLabel} 0 0 100% 24u "UDM normally keeps your data (downloads, database, settings) when you uninstall, in case you reinstall. You can remove all of it now."
+    ${NSD_CreateCheckbox} 0 28u 100% 12u "Remove all UDM data from this computer"
+    Pop $RemoveAllDataCheckbox
+    ${NSD_SetState} $RemoveAllDataCheckbox ${BST_UNCHECKED}
+    nsDialogs::Show
+FunctionEnd
+
+Function un.DataPageLeave
+    ${NSD_GetState} $RemoveAllDataCheckbox $RemoveAllData
+FunctionEnd
+
 Section "UDM" SecMain
     SectionIn RO
     SetOutPath "$INSTDIR"
+
+    ; A setup overwrite must land in installed mode: strip any portable
+    ; markers sitting in the install dir. A portable copy overwritten
+    ; by setup keeps its marker otherwise, and the app would go on
+    ; treating the install as portable. (Heal v2 covers the case where
+    ; a registry uninstall entry points here; this covers the plain
+    ; overwrite path.)
+    Delete "$INSTDIR\udm.portable"
+    Delete "$INSTDIR\UDM.portable"
+    Delete "$INSTDIR\quget.portable"
 
     ; If an older copy is running, ask politely instead of failing midway.
     File /oname=${EXE}        "..\..\dist\${EXE}"
@@ -154,6 +188,21 @@ Section "Uninstall"
     DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\pw.cino.udm.handoff.chrome"
     DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\pw.cino.udm.handoff.firefox"
 
+    ; Opt-in full removal (checkbox on the data page; default
+    ; unchecked, and silent uninstalls never see the page, so they
+    ; keep data too): the per-user data root, the autostart entry,
+    ; and the machine-scope browser host keys. The HKCU host keys
+    ; above are swept unconditionally, as before. Portable data
+    ; beside the exe is covered by the recursive install-dir
+    ; removal at the end of this section - in portable mode the
+    ; data root IS the exe dir.
+    ${If} $RemoveAllData == 1
+        DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "UDM"
+        DeleteRegKey HKLM "Software\Google\Chrome\NativeMessagingHosts\pw.cino.udm.handoff.chrome"
+        DeleteRegKey HKLM "Software\Mozilla\NativeMessagingHosts\pw.cino.udm.handoff.firefox"
+        RMDir /r "$LOCALAPPDATA\${APPNAME}"
+    ${EndIf}
+
     Delete "$INSTDIR\${EXE}"
     Delete "$INSTDIR\${CLIEXE}"
     Delete "$INSTDIR\${HOSTEXE}"
@@ -165,8 +214,14 @@ Section "Uninstall"
     RMDir /r "$INSTDIR\extension"
     Delete "$INSTDIR\update-pin.txt"
     Delete "$INSTDIR\uninstall.exe"
-    RMDir "$INSTDIR"
+    ${If} $RemoveAllData == 1
+        RMDir /r "$INSTDIR"
+    ${Else}
+        RMDir "$INSTDIR"
+    ${EndIf}
 
-    ; NOTE: user data (%LOCALAPPDATA%\UDM) is deliberately left behind.
-    ; Uninstalling the program must not delete your downloads or database.
+    ; NOTE: user data (%LOCALAPPDATA%\UDM) is deliberately left behind
+    ; unless the user ticked the full-removal checkbox on the data
+    ; page. Uninstalling the program must not delete your downloads
+    ; or database by accident.
 SectionEnd
