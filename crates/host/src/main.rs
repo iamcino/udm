@@ -362,7 +362,7 @@ fn wait_for_exit(pid: u32, timeout_ms: u32) -> bool {
     }
     unsafe {
         let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-        if handle.is_null() {
+        if handle == 0 {
             return true;
         }
         let rc = WaitForSingleObject(handle, timeout_ms);
