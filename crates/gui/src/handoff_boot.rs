@@ -86,6 +86,22 @@ pub fn start(paths: &Paths, engine: Arc<Engine>) -> Option<Arc<Coordinator>> {
             .as_deref()
             .and_then(usagi::handoff::host_exe_sha256),
     );
+    // Quit-for-installer (installer/host package unit 2): the pipe's
+    // `quit` op fires this hook. It marks the shutdown dirty and ends
+    // the event loop; the app's normal post-loop shutdown then runs
+    // the flush, and main clears the marker once the flush completes -
+    // so a marker surviving to the next start means this exit never
+    // finished (force-kill or crash mid-flush).
+    {
+        let hook_paths = paths.clone();
+        coordinator.set_quit_hook(Some(Arc::new(move || {
+            if let Err(e) = usagi::paths::mark_dirty(&hook_paths) {
+                tracing::warn!(error = %e, "installer quit: cannot write the dirty marker");
+            }
+            tracing::info!("installer quit: quitting for an install");
+            slint::quit_event_loop();
+        })));
+    }
     let gui_coordinator = coordinator.clone();
     tracing::info!(
         callers = callers.len(),

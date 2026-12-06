@@ -142,6 +142,29 @@ fn main() {
         usagi::updater::finish_previous_update(layout);
     }
 
+    // Installer-quit leftovers (installer/host package unit 2): a
+    // dirty marker at startup means the previous quit-for-installer
+    // never finished its flush; the rename-aside sweep and the
+    // installer's pending-cleanup list are consumed here, once,
+    // before the engine starts taking work.
+    if usagi::paths::dirty_pending(&paths) {
+        tracing::warn!("installer quit: previous shutdown did not complete cleanly");
+        usagi::paths::clear_dirty(&paths);
+    }
+    let mut sweep = usagi::paths::sweep_old_files(&paths.root);
+    if let Some(exe_dir) = &paths.exe_dir {
+        sweep.extend(usagi::paths::sweep_old_files(exe_dir));
+    }
+    let cleanup = usagi::paths::apply_pending_cleanup(&paths);
+    if !sweep.removed.is_empty() || !cleanup.removed.is_empty() {
+        tracing::info!(
+            swept = sweep.removed.len(),
+            cleaned = cleanup.removed.len(),
+            "installer quit: deferred files swept"
+        );
+    }
+    let quit_paths = paths.clone();
+
     let handoff_paths = paths.clone();
     let engine = match EngineBuilder::new().paths(paths).build() {
         Ok(e) => Arc::new(e),
@@ -240,6 +263,12 @@ fn main() {
     let _ = ui.hide();
     // Graceful: stop the supervisor, flush redb, close QUIC connections.
     engine.shutdown();
+    // A completed quit-for-installer clears its dirty marker here,
+    // after the flush: a marker still present at the next start means
+    // this shutdown never finished (installer/host package unit 2).
+    if usagi::paths::clear_dirty(&quit_paths) {
+        tracing::info!("installer quit: shutdown completed, dirty marker cleared");
+    }
     tracing::info!("udm stopped");
 
     if let Err(e) = result {

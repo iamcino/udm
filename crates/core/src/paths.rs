@@ -20,6 +20,120 @@ use crate::error::{Error, Result};
 /// Marker file: if it sits next to the executable, udm runs in portable mode.
 pub const PORTABLE_MARKER: &str = "udm.portable";
 
+/// File in the data root marking a quit-for-installer in progress
+/// (installer/host package unit 2). The GUI writes it when the pipe's
+/// `quit` op fires and clears it after the shutdown flush completes;
+/// a marker still present at the next start means the shutdown was
+/// interrupted (force-kill or crash) and the exit was dirty.
+pub const QUIT_DIRTY_MARKER: &str = "udm.dirty";
+
+/// Infix marking a file deferred for deletion by the installer's
+/// rename-aside step (SafeDeleteOrDefer, installer/host package
+/// unit 3): `<name>.udm-old.<unique>`. The app sweeps files carrying
+/// this infix from the data root and the exe dir at startup.
+pub const OLD_FILE_INFIX: &str = ".udm-old.";
+
+/// File in the data root listing paths the installer could not remove
+/// (per-user scope has no reboot-deletion primitive): a JSON array of
+/// path strings, written by the installer (unit 3), consumed by the
+/// app at startup (unit 2).
+pub const PENDING_CLEANUP_NAME: &str = "pending-cleanup.json";
+
+/// Where the quit-for-installer dirty marker lives.
+pub fn dirty_marker_path(paths: &Paths) -> PathBuf {
+    paths.root.join(QUIT_DIRTY_MARKER)
+}
+
+/// Record that a quit-for-installer has begun. Best-effort by design:
+/// callers log and continue - the marker is a recovery signal, not a
+/// lock, and a failed write must never block the shutdown itself.
+pub fn mark_dirty(paths: &Paths) -> std::io::Result<()> {
+    std::fs::write(dirty_marker_path(paths), "quit-for-installer in progress\n")
+}
+
+/// Clear the dirty marker. Returns whether one was present.
+pub fn clear_dirty(paths: &Paths) -> bool {
+    let path = dirty_marker_path(paths);
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+        true
+    } else {
+        false
+    }
+}
+
+/// Whether a quit-for-installer was left incomplete.
+pub fn dirty_pending(paths: &Paths) -> bool {
+    dirty_marker_path(paths).exists()
+}
+
+/// Outcome of a deferred-file sweep: what was deleted and what had to
+/// be kept (still locked, or not a plain file) for a later attempt.
+#[derive(Debug, Default)]
+pub struct SweepReport {
+    pub removed: Vec<PathBuf>,
+    pub kept: Vec<PathBuf>,
+}
+
+impl SweepReport {
+    pub fn extend(&mut self, other: SweepReport) {
+        self.removed.extend(other.removed);
+        self.kept.extend(other.kept);
+    }
+}
+
+/// Delete every `*.udm-old.*` file directly inside `dir` (the rename-
+/// aside leftovers of SafeDeleteOrDefer). Non-recursive; a missing
+/// directory is an empty report, not an error.
+pub fn sweep_old_files(dir: &Path) -> SweepReport {
+    let mut report = SweepReport::default();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return report;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_old = entry
+            .file_name()
+            .to_str()
+            .map(|name| name.contains(OLD_FILE_INFIX))
+            .unwrap_or(false);
+        if !is_old || !path.is_file() {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => report.removed.push(path),
+            Err(_) => report.kept.push(path),
+        }
+    }
+    report
+}
+
+/// Consume the installer's pending-cleanup list: delete each listed
+/// file (best effort), then remove the list itself. A missing or
+/// malformed list is an empty report; a malformed list is left in
+/// place for diagnosis.
+pub fn apply_pending_cleanup(paths: &Paths) -> SweepReport {
+    let mut report = SweepReport::default();
+    let list_path = paths.root.join(PENDING_CLEANUP_NAME);
+    let Ok(text) = std::fs::read_to_string(&list_path) else {
+        return report;
+    };
+    let Ok(list) = serde_json::from_str::<Vec<String>>(&text) else {
+        return report;
+    };
+    for item in list {
+        let path = PathBuf::from(item);
+        if path.is_file() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => report.removed.push(path),
+                Err(_) => report.kept.push(path),
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&list_path);
+    report
+}
+
 /// Caps marker (0.5.0 branding). New portable installs write this name;
 /// the lowercase marker stays accepted (0.4.0 bridge zips carry it).
 pub const PORTABLE_MARKER_CAPS: &str = "UDM.portable";
@@ -1025,5 +1139,66 @@ mod tests {
         restore_env(DATA_DIR_ENV, prior_data);
         restore_env(PORTABLE_ENV, prior_portable);
         restore_env(LEGACY_PORTABLE_ENV, prior_legacy);
+    }
+}
+
+#[cfg(test)]
+mod quit_sweep_tests {
+    use super::*;
+
+    fn test_paths(root: &Path) -> Paths {
+        Paths {
+            root: root.to_path_buf(),
+            db_file: root.join("udm.redb"),
+            log_file: root.join("udm.log"),
+            temp_dir: root.join("tmp"),
+            default_download_dir: root.join("downloads"),
+            portable: false,
+            exe_dir: None,
+        }
+    }
+
+    #[test]
+    fn dirty_marker_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = test_paths(dir.path());
+        assert!(!dirty_pending(&paths));
+        assert!(!clear_dirty(&paths));
+        mark_dirty(&paths).expect("mark");
+        assert!(dirty_pending(&paths));
+        assert!(clear_dirty(&paths));
+        assert!(!dirty_pending(&paths));
+    }
+
+    #[test]
+    fn sweep_removes_only_old_infix_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old = dir.path().join("UDM.exe.udm-old.1234");
+        let keep = dir.path().join("UDM.exe");
+        std::fs::write(&old, b"x").expect("write old");
+        std::fs::write(&keep, b"x").expect("write keep");
+        let report = sweep_old_files(dir.path());
+        assert_eq!(report.removed, vec![old.clone()]);
+        assert!(report.kept.is_empty());
+        assert!(!old.exists());
+        assert!(keep.exists());
+    }
+
+    #[test]
+    fn pending_cleanup_consumes_listed_files_and_the_list() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = test_paths(dir.path());
+        let victim = dir.path().join("stale.dll.udm-old.9");
+        std::fs::write(&victim, b"x").expect("write victim");
+        let list = dir.path().join(PENDING_CLEANUP_NAME);
+        std::fs::write(
+            &list,
+            serde_json::to_string(&vec![victim.to_string_lossy().into_owned()]).expect("json"),
+        )
+        .expect("write list");
+        let report = apply_pending_cleanup(&paths);
+        assert_eq!(report.removed, vec![victim.clone()]);
+        assert!(!victim.exists());
+        assert!(!list.exists(), "the list itself is consumed");
     }
 }

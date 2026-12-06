@@ -20,6 +20,14 @@
 //!   `udm-host.caller` beside this executable.
 //! * `--register <chrome|firefox> <extension-id>` and
 //!   `--unregister <browser>` are the explicit per-user registry CLI.
+//! * `--quit-app` asks the running app to quit for an install: it
+//!   pairs on the handoff pipe under the installer caller identity,
+//!   sends the `quit` op, and waits for the app process to exit
+//!   (installer/host package unit 2). Exit status is the installer
+//!   contract: 0 = the app exited inside the grace window, 3 = the
+//!   app accepted but is still running after it (the installer
+//!   decides on a force-kill), 1 = the app could not be asked (not
+//!   running, no pairing key, pairing refused).
 //! * Any other shape is rejected: usage on stderr, exit status 2,
 //!   stdout untouched.
 //!
@@ -80,12 +88,14 @@ fn main() {
                 bridge(invocation);
             }
             Launch::Maintenance => std::process::exit(reg::run(&args)),
+            Launch::QuitApp => std::process::exit(quit_app()),
             Launch::Reject => reject(),
         }
         return;
     }
     match classify(&args) {
         Launch::Maintenance => std::process::exit(reg::run(&args)),
+        Launch::QuitApp => std::process::exit(quit_app()),
         Launch::Reject => reject(),
         Launch::Bridge(invocation) => match shadow::hand_over_to_shadow(&args) {
             Ok(true) => {}
@@ -277,4 +287,93 @@ fn own_sha256() -> Option<String> {
         Some(shadow::sha256_hex(&bytes))
     })
     .clone()
+}
+
+/// `udm-host --quit-app`: the installer's speaker for the pipe `quit`
+/// op (installer/host package unit 2). Pairs under the installer
+/// caller identity - the only identity the app accepts the op from -
+/// sends the op, then waits on the app process handle for the grace
+/// window (Jax: 5-8 s, flush-gated). Exit codes are the installer
+/// contract stated in the module docs: 0 exited, 3 still running,
+/// 1 could not be asked.
+fn quit_app() -> i32 {
+    let paths = match Paths::discover() {
+        Ok(p) => p,
+        Err(_) => return 1,
+    };
+    let secret = match std::fs::read_to_string(paths.root.join("handoff").join("pairing.key")) {
+        Ok(s) => s.trim().to_string(),
+        Err(_) => {
+            log(&paths, "quit-app: no pairing key (app not running)");
+            return 1;
+        }
+    };
+    let name = match pipe_name() {
+        Ok(n) => n,
+        Err(_) => return 1,
+    };
+    let mut client = match PipeClient::connect(&name) {
+        Ok(c) => c,
+        Err(_) => {
+            log(&paths, "quit-app: pipe connect failed (app not running)");
+            return 1;
+        }
+    };
+    match client.pair(&secret, usagi::handoff_pipe::INSTALLER_CALLER) {
+        Ok(true) => {}
+        _ => {
+            log(&paths, "quit-app: pairing refused");
+            return 1;
+        }
+    }
+    let resp = match client.request(&json!({"v": 1, "op": "quit"})) {
+        Ok(r) => r,
+        Err(_) => {
+            log(&paths, "quit-app: quit request failed");
+            return 1;
+        }
+    };
+    if resp.get("status").and_then(Value::as_str) != Some("ok") {
+        log(&paths, "quit-app: app refused the quit op");
+        return 1;
+    }
+    let pid = resp.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+    log(&paths, "quit-app: app accepted, waiting for exit");
+    if wait_for_exit(pid, 8_000) {
+        0
+    } else {
+        log(&paths, "quit-app: app still running after the grace window");
+        3
+    }
+}
+
+/// Wait until `pid` exits or `timeout_ms` passes; true = exited.
+/// Windows: WaitForSingleObject on the process handle (Jax: handle
+/// wait, never tasklist polling). A process that cannot be opened is
+/// already gone, which counts as exited.
+#[cfg(windows)]
+fn wait_for_exit(pid: u32, timeout_ms: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return true;
+        }
+        let rc = WaitForSingleObject(handle, timeout_ms);
+        let _ = CloseHandle(handle);
+        rc == WAIT_OBJECT_0
+    }
+}
+
+/// Non-Windows builds are development-only: the quit ack means the
+/// app has committed to exit, so there is nothing further to wait on.
+#[cfg(not(windows))]
+fn wait_for_exit(_pid: u32, _timeout_ms: u32) -> bool {
+    true
 }

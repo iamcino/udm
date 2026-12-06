@@ -536,6 +536,11 @@ struct Inner {
     /// version skew, answer `host_version_mismatch`, and exit for a
     /// respawn (installer/host package unit 1). Session-only.
     host_sha256: Option<String>,
+    /// Installer quit hook (installer/host package unit 2): the GUI
+    /// registers the app-exit closure here; the pipe's `quit` op fires
+    /// it via `Coordinator::request_quit`. Kept as data on the
+    /// coordinator because the pipe dispatch reaches nothing else.
+    quit_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// SHA-256 (lowercase hex) of the host executable beside the app
@@ -583,6 +588,7 @@ impl Coordinator {
                 expiry_notices: HashSet::new(),
                 ext_versions: HashMap::new(),
                 host_sha256: None,
+                quit_hook: None,
             }),
             engine,
             clock,
@@ -1259,6 +1265,35 @@ impl Coordinator {
     pub fn host_sha256(&self) -> Option<String> {
         let inner = self.inner.lock().expect("handoff lock poisoned");
         inner.host_sha256.clone()
+    }
+
+    /// Register the app-exit hook fired by the pipe's `quit` op (see
+    /// `Inner::quit_hook`). Set once at coordinator start by the GUI;
+    /// `None` (the default) makes `request_quit` refuse.
+    pub fn set_quit_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let mut inner = self.inner.lock().expect("handoff lock poisoned");
+        inner.quit_hook = hook;
+    }
+
+    /// Fire the registered quit hook, if any. The hook runs on a
+    /// spawned thread after a short delay, so the pipe reply reaches
+    /// the speaker before the app starts exiting. Returns whether a
+    /// hook was registered (and therefore fired).
+    pub fn request_quit(&self) -> bool {
+        let hook = {
+            let inner = self.inner.lock().expect("handoff lock poisoned");
+            inner.quit_hook.clone()
+        };
+        match hook {
+            Some(hook) => {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    hook();
+                });
+                true
+            }
+            None => false,
+        }
     }
 
     /// The transactions a user must be shown as needing recovery: the

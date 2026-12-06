@@ -53,6 +53,10 @@ pub enum Launch {
     /// A registry CLI invocation (`--register` / `--unregister`). The
     /// arguments go to `reg::run`, which validates their exact shape.
     Maintenance,
+    /// Ask the running app to quit for an install (`--quit-app`,
+    /// exactly, no further arguments). A maintenance shape: it never
+    /// bridges and never shadows.
+    QuitApp,
     /// Matches no documented shape: reject cleanly.
     Reject,
 }
@@ -65,6 +69,13 @@ pub fn classify(args: &[String]) -> Launch {
     };
     if first == "--register" || first == "--unregister" {
         return Launch::Maintenance;
+    }
+    if first == "--quit-app" {
+        return if args.len() == 1 {
+            Launch::QuitApp
+        } else {
+            Launch::Reject
+        };
     }
     if let Some(id) = parse_chrome_origin(first) {
         // Documented Chromium-family shape: the origin, optionally
@@ -192,6 +203,13 @@ mod tests {
         // Malformed maintenance shapes still route to the CLI, which
         // owns their exact validation and usage text.
         assert_eq!(classify(&args_of(&["--register"])), Launch::Maintenance);
+    }
+
+    #[test]
+    fn quit_app_is_a_maintenance_shape() {
+        assert_eq!(classify(&args_of(&["--quit-app"])), Launch::QuitApp);
+        // Extra arguments are not the documented shape.
+        assert_eq!(classify(&args_of(&["--quit-app", "now"])), Launch::Reject);
     }
 
     #[test]

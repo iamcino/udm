@@ -87,6 +87,12 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Option<Value>> {
 /// Validation failures never mutate: they answer `conflict` with a coarse
 /// detail (freeze §3 knows no generic error status; a rejected request is
 /// a conflict without mutation).
+/// The only caller identity allowed to send the `quit` op: the local
+/// installer's speaker (`udm-host --quit-app`, installer/host package
+/// unit 2). It pairs with the same per-user pairing secret as every
+/// other caller; the identity string is what gates the op.
+pub const INSTALLER_CALLER: &str = "installer:udm-host";
+
 fn dispatch(coordinator: &Coordinator, caller: &str, req: &Value) -> Value {
     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
     let tx = req
@@ -107,6 +113,23 @@ fn dispatch(coordinator: &Coordinator, caller: &str, req: &Value) -> Value {
         if !version.is_empty() && version.len() <= 64 {
             coordinator.note_ext_version(caller, version);
         }
+    }
+    if op == "quit" {
+        // Quit-for-installer (installer/host package unit 2): the
+        // installer asks the app to shut down so files can be replaced.
+        // Installer caller only; the coordinator fires the GUI's quit
+        // hook (dirty marker + event-loop exit; the flush itself is the
+        // app's normal post-loop shutdown). The reply carries the app
+        // pid so the speaker can wait on the process handle. No hook
+        // registered means this build cannot be asked: conflict, no
+        // mutation - the same rejection shape as every refused request.
+        if caller != INSTALLER_CALLER {
+            return conflict("request rejected");
+        }
+        if coordinator.request_quit() {
+            return json!({"v": 1, "op": "quit", "status": "ok", "pid": std::process::id()});
+        }
+        return conflict("request rejected");
     }
     if op == "hello" {
         // The hello reply carries the host build the app expects, when
@@ -513,5 +536,80 @@ mod windows_impl {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod quit_tests {
+    use super::*;
+    use crate::error::Result as CoreResult;
+    use crate::handoff::{CoordinatorConfig, EnginePort, HandoffClock, MemoryStore};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    struct NoEngine;
+    impl EnginePort for NoEngine {
+        fn add_handoff_task(
+            &self,
+            _intent: &crate::handoff::HandoffIntent,
+            _tx: &str,
+            _decision: Option<&crate::handoff::UserDecision>,
+        ) -> CoreResult<u64> {
+            unreachable!("quit tests never add tasks")
+        }
+        fn find_handoff_task(&self, _tx: &str) -> CoreResult<Option<u64>> {
+            Ok(None)
+        }
+    }
+
+    struct FixedClock;
+    impl HandoffClock for FixedClock {
+        fn now_ms(&self) -> i64 {
+            1_700_000_000_000
+        }
+    }
+
+    fn coordinator() -> Coordinator {
+        Coordinator::open(
+            Box::new(MemoryStore::new()),
+            Arc::new(NoEngine),
+            Arc::new(FixedClock),
+            CoordinatorConfig {
+                lease: Duration::from_secs(60),
+                allowed_callers: vec![INSTALLER_CALLER.to_string()],
+                require_decision: true,
+            },
+        )
+        .expect("coordinator opens")
+    }
+
+    #[test]
+    fn quit_from_a_browser_caller_is_refused() {
+        let c = coordinator();
+        let reply = dispatch(&c, "chrome:some-ext", &json!({"v": 1, "op": "quit"}));
+        assert_eq!(reply["status"], "conflict");
+    }
+
+    #[test]
+    fn quit_without_a_hook_is_refused() {
+        let c = coordinator();
+        let reply = dispatch(&c, INSTALLER_CALLER, &json!({"v": 1, "op": "quit"}));
+        assert_eq!(reply["status"], "conflict");
+    }
+
+    #[test]
+    fn quit_with_a_hook_answers_ok_and_fires_it() {
+        let c = coordinator();
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = fired.clone();
+        c.set_quit_hook(Some(Arc::new(move || {
+            flag.store(true, Ordering::SeqCst);
+        })));
+        let reply = dispatch(&c, INSTALLER_CALLER, &json!({"v": 1, "op": "quit"}));
+        assert_eq!(reply["status"], "ok");
+        assert_eq!(reply["pid"], json!(std::process::id()));
+        // The hook fires on a 150 ms delay; give it room.
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(fired.load(Ordering::SeqCst), "quit hook must fire");
     }
 }
