@@ -2,16 +2,19 @@
 # (github: iamcino/udm, gitlab: cino-group/udm) and verify afterwards
 # that both hosts agree on the branch tip and on every tag.
 #
-# Usage: tools\push-both.ps1 [-Branch <name>] [-RemoteA github] [-RemoteB gitlab]
-# Defaults: the current branch, remotes github + gitlab.
+# Usage: tools\push-both.ps1 [-Branch <name>] [-RemoteA <name>] [-RemoteB <name>]
+# Defaults: the current branch; the two remotes are resolved by URL
+# (the remote pointing at github.com and the one pointing at
+# gitlab.com), so the script works in any clone whatever the remotes
+# are named there. -RemoteA / -RemoteB override the resolution.
 # Exits 0 only when both remotes match exactly; any failed push or
 # any divergence aborts with a loud error and exit code 1.
 # No secrets in this file: git uses the existing credential helpers.
 
 param(
     [string]$Branch = "",
-    [string]$RemoteA = "github",
-    [string]$RemoteB = "gitlab"
+    [string]$RemoteA = "",
+    [string]$RemoteB = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -22,6 +25,21 @@ function Invoke-Git {
     if ($LASTEXITCODE -ne 0) {
         throw "git $($GitArgs -join ' ') failed with exit code $LASTEXITCODE"
     }
+}
+
+function Get-RemoteByHost {
+    param([string]$HostPart)
+    $names = & git remote
+    if ($LASTEXITCODE -ne 0) {
+        throw "git remote failed with exit code $LASTEXITCODE"
+    }
+    foreach ($name in $names) {
+        $url = & git remote get-url $name
+        if ($LASTEXITCODE -eq 0 -and $url -like "*$HostPart*") {
+            return $name.Trim()
+        }
+    }
+    throw "no git remote points at $HostPart - add one or pass the remote name explicitly"
 }
 
 function Get-RemoteRefs {
@@ -38,6 +56,13 @@ function Get-RemoteRefs {
         }
     }
     return $map
+}
+
+if (-not $RemoteA) {
+    $RemoteA = Get-RemoteByHost "github.com"
+}
+if (-not $RemoteB) {
+    $RemoteB = Get-RemoteByHost "gitlab.com"
 }
 
 if (-not $Branch) {
