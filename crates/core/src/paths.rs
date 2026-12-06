@@ -350,25 +350,48 @@ struct HealOutcome {
 
 /// The startup heal proper, over explicit roots so it is testable
 /// without touching process state. Returns Some when the install
-/// proves flipped - a marker next to the executable while the
-/// per-user database holds the user's data:
+/// proves flipped. Two signals prove a flip:
+///
+/// * the per-user database holds the user's data while a marker
+///   sits next to the executable (the original heal), or
+/// * an uninstall-registry entry points at this executable
+///   directory (heal v2, task 20261206T114439-7f2b81): the app was
+///   installed by the installer, so a marker beside the exe is a
+///   leftover, never a portable choice - regardless of what the
+///   per-user database holds.
+///
+/// Outcomes:
 ///
 /// * portable database empty (or never created): just remove the
 ///   marker; the per-user root takes over (the field case).
-/// * portable database ALSO holds data (tasks created after the
-///   flip): the per-user database stays primary, each populated
-///   portable database file is renamed to a timestamped backup
-///   beside itself - bytes untouched, never merged, never deleted -
-///   and the marker is removed. If a backup rename fails, the heal
-///   does not fire and nothing is left half-moved: the next start
-///   retries.
+/// * per-user database populated, portable database ALSO holds
+///   data (tasks created after the flip): the per-user database
+///   stays primary, each populated portable database file is
+///   renamed to a timestamped backup beside itself - bytes
+///   untouched, never merged, never deleted - and the marker is
+///   removed.
+/// * registry signal with an EMPTY per-user database and a
+///   populated portable one (the 0.5.3 setup-overwrite field
+///   case): the portable database is adopted - moved into the
+///   per-user root under its own name, bytes untouched - and the
+///   marker is removed.
+/// * If a rename fails, the heal does not fire and nothing is
+///   left half-moved: the next start retries.
 fn heal_flipped(exe_dir: &Path, per_user_root: &Path) -> Option<HealOutcome> {
+    heal_flipped_probed(exe_dir, per_user_root, uninstall_entry_points_at(exe_dir))
+}
+
+fn heal_flipped_probed(
+    exe_dir: &Path,
+    per_user_root: &Path,
+    installed_signal: bool,
+) -> Option<HealOutcome> {
     let per_user_dbs = db_files(per_user_root);
-    if !per_user_dbs
+    let per_user_populated = per_user_dbs
         .iter()
-        .any(|db| crate::store::db_has_user_data(db))
-    {
-        return None; // nothing stranded: a genuine portable install
+        .any(|db| crate::store::db_has_user_data(db));
+    if !per_user_populated && !installed_signal {
+        return None; // nothing stranded, no install record: genuine portable
     }
     let portable_root = exe_dir.join("data");
     let populated: Vec<PathBuf> = db_files(&portable_root)
@@ -376,7 +399,7 @@ fn heal_flipped(exe_dir: &Path, per_user_root: &Path) -> Option<HealOutcome> {
         .filter(|db| crate::store::db_has_user_data(db))
         .collect();
     let mut set_aside: Vec<String> = Vec::new();
-    if !populated.is_empty() {
+    if per_user_populated && !populated.is_empty() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -406,6 +429,26 @@ fn heal_flipped(exe_dir: &Path, per_user_root: &Path) -> Option<HealOutcome> {
                     .into_owned()
             })
             .collect();
+    } else if !per_user_populated && !populated.is_empty() {
+        // Registry-signal adoption: the per-user root is empty and
+        // the populated portable database holds the user's data -
+        // move it into the per-user root under its own name, bytes
+        // untouched. Any failure rolls the moves back and stays
+        // portable this run; the next start retries.
+        let _ = fs::create_dir_all(per_user_root);
+        let mut adopted: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for db in &populated {
+            let target = per_user_root.join(db.file_name().unwrap_or_default());
+            if fs::rename(db, &target).is_ok() {
+                adopted.push((db.clone(), target));
+            }
+        }
+        if adopted.len() != populated.len() {
+            for (db, target) in &adopted {
+                let _ = fs::rename(target, db);
+            }
+            return None;
+        }
     }
     for marker in [
         PORTABLE_MARKER,
@@ -415,6 +458,174 @@ fn heal_flipped(exe_dir: &Path, per_user_root: &Path) -> Option<HealOutcome> {
         let _ = fs::remove_file(exe_dir.join(marker));
     }
     Some(HealOutcome { set_aside })
+}
+
+/// Normalize an install path from the registry for comparison:
+/// quotes stripped, forward slashes folded, trailing separator
+/// dropped, case folded (Windows paths are case-insensitive).
+fn norm_install_path(raw: &str) -> String {
+    let mut out = raw.trim().trim_matches('"').replace('/', "\\");
+    while out.ends_with('\\') && out.len() > 1 {
+        out.pop();
+    }
+    out.to_lowercase()
+}
+
+/// The directory an UninstallString points at: the string is the
+/// uninstaller path, optionally quoted, optionally followed by
+/// arguments - the directory is its parent.
+fn uninstall_string_dir(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let exe = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or_default()
+    } else {
+        trimmed
+    };
+    let exe = exe.trim();
+    match exe.rfind('\\') {
+        Some(idx) => norm_install_path(&exe[..idx]),
+        None => norm_install_path(exe),
+    }
+}
+
+/// Whether one uninstall entry identifies UDM and points at
+/// `exe_dir` - via InstallLocation (the directory itself) or
+/// UninstallString (the uninstaller inside it). Pure, so the
+/// registry-signal cases are unit-testable without a registry.
+fn entry_points_at(
+    key_name: &str,
+    display_name: &str,
+    install_location: &str,
+    uninstall_string: &str,
+    exe_dir: &Path,
+) -> bool {
+    let is_udm = key_name == "UDM" || display_name.starts_with("UDM");
+    if !is_udm {
+        return false;
+    }
+    let here = norm_install_path(&exe_dir.to_string_lossy());
+    (!install_location.trim().is_empty() && norm_install_path(install_location) == here)
+        || (!uninstall_string.trim().is_empty() && uninstall_string_dir(uninstall_string) == here)
+}
+
+/// The heal v2 signal: an uninstall entry under HKCU or HKLM
+/// points at this executable directory, proving the installer put
+/// the app here. A genuine portable copy has no such entry.
+/// Non-Windows builds have no registry: always false.
+fn uninstall_entry_points_at(exe_dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        uninstall_entry_points_at_windows(exe_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe_dir;
+        false
+    }
+}
+
+#[cfg(windows)]
+fn uninstall_entry_points_at_windows(exe_dir: &Path) -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_sz(hkey: HKEY, name: &[u16]) -> String {
+        let mut ty: u32 = 0;
+        let mut len: u32 = 0;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                std::ptr::null_mut(),
+                &mut len,
+            )
+        };
+        if rc != 0 || len < 2 || (ty != 1 && ty != 2) {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len as usize / 2) + 1];
+        let mut len2 = (buf.len() * 2) as u32;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                buf.as_mut_ptr() as *mut u8,
+                &mut len2,
+            )
+        };
+        if rc != 0 {
+            return String::new();
+        }
+        let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    }
+
+    fn hive_has_entry(hive: HKEY, exe_dir: &Path) -> bool {
+        let path = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall");
+        let mut root: HKEY = std::ptr::null_mut();
+        let rc = unsafe { RegOpenKeyExW(hive, path.as_ptr(), 0, KEY_READ, &mut root) };
+        if rc != 0 {
+            return false;
+        }
+        let display = wide("DisplayName");
+        let location = wide("InstallLocation");
+        let uninstall = wide("UninstallString");
+        let mut found = false;
+        for index in 0..512u32 {
+            let mut name_buf = vec![0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let rc = unsafe {
+                RegEnumKeyExW(
+                    root,
+                    index,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                break;
+            }
+            let key_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let sub_path = wide(&format!(
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{key_name}"
+            ));
+            let mut sub: HKEY = std::ptr::null_mut();
+            let rc = unsafe { RegOpenKeyExW(hive, sub_path.as_ptr(), 0, KEY_READ, &mut sub) };
+            if rc != 0 {
+                continue;
+            }
+            let hit = entry_points_at(
+                &key_name,
+                &read_sz(sub, &display),
+                &read_sz(sub, &location),
+                &read_sz(sub, &uninstall),
+                exe_dir,
+            );
+            unsafe { RegCloseKey(sub) };
+            if hit {
+                found = true;
+                break;
+            }
+        }
+        unsafe { RegCloseKey(root) };
+        found
+    }
+
+    hive_has_entry(HKEY_CURRENT_USER, exe_dir) || hive_has_entry(HKEY_LOCAL_MACHINE, exe_dir)
 }
 
 /// `<name>.set-aside-<unix seconds>`, numbered further while the
@@ -923,6 +1134,134 @@ mod tests {
             portable_db.exists(),
             "the empty portable database is left in place, not deleted"
         );
+    }
+
+    #[test]
+    fn heal_v2_registry_signal_adopts_a_populated_portable_db() {
+        // The 0.5.3 setup-overwrite field case (7f2b81): the
+        // per-user database is empty, the portable one holds the
+        // user's tasks, and an uninstall entry points here. The
+        // portable database is adopted into the per-user root.
+        let exe = tempfile::tempdir().unwrap();
+        let per_user = tempfile::tempdir().unwrap();
+        fs::write(exe.path().join(PORTABLE_MARKER), b"").unwrap();
+        let portable_db = exe.path().join("data").join("udm.redb");
+        populated_db(&portable_db);
+        let bytes_before = fs::read(&portable_db).unwrap();
+        let outcome = heal_flipped_probed(exe.path(), per_user.path(), true)
+            .expect("the registry signal must fire the heal");
+        assert!(outcome.set_aside.is_empty(), "adoption sets nothing aside");
+        let adopted = per_user.path().join("udm.redb");
+        assert!(
+            adopted.exists(),
+            "the database moved into the per-user root"
+        );
+        assert_eq!(
+            fs::read(&adopted).unwrap(),
+            bytes_before,
+            "the adopted database is byte-identical"
+        );
+        assert!(
+            !portable_db.exists(),
+            "the portable copy was moved, not copied"
+        );
+        assert!(
+            !exe.path().join(PORTABLE_MARKER).exists(),
+            "the marker is removed"
+        );
+    }
+
+    #[test]
+    fn heal_v2_registry_signal_keeps_the_both_populated_rule() {
+        // Signal present but BOTH databases populated: the existing
+        // rule stands - per-user primary, portable set aside.
+        let exe = tempfile::tempdir().unwrap();
+        let per_user = tempfile::tempdir().unwrap();
+        fs::write(exe.path().join(PORTABLE_MARKER), b"").unwrap();
+        let portable_db = exe.path().join("data").join("udm.redb");
+        populated_db(&portable_db);
+        let user_db = per_user.path().join("udm.redb");
+        populated_db(&user_db);
+        let user_bytes = fs::read(&user_db).unwrap();
+        let outcome =
+            heal_flipped_probed(exe.path(), per_user.path(), true).expect("the heal must fire");
+        assert_eq!(outcome.set_aside.len(), 1, "the portable db is set aside");
+        assert_eq!(
+            fs::read(&user_db).unwrap(),
+            user_bytes,
+            "the per-user database is untouched"
+        );
+        assert!(!portable_db.exists(), "the portable db moved aside");
+    }
+
+    #[test]
+    fn heal_v2_registry_signal_flips_with_no_data_anywhere() {
+        // Signal present, no database on either side: the install
+        // is still flipped - the marker is a leftover.
+        let exe = tempfile::tempdir().unwrap();
+        let per_user = tempfile::tempdir().unwrap();
+        fs::write(exe.path().join(PORTABLE_MARKER_CAPS), b"").unwrap();
+        let outcome = heal_flipped_probed(exe.path(), per_user.path(), true)
+            .expect("the registry signal alone flips the install");
+        assert!(outcome.set_aside.is_empty());
+        assert!(!exe.path().join(PORTABLE_MARKER_CAPS).exists());
+    }
+
+    #[test]
+    fn heal_v2_no_signal_genuine_portable_stays_portable() {
+        // No signal, empty per-user root, populated portable db:
+        // a genuine portable install - the heal must NOT fire.
+        let exe = tempfile::tempdir().unwrap();
+        let per_user = tempfile::tempdir().unwrap();
+        fs::write(exe.path().join(PORTABLE_MARKER), b"").unwrap();
+        let portable_db = exe.path().join("data").join("udm.redb");
+        populated_db(&portable_db);
+        assert!(
+            heal_flipped_probed(exe.path(), per_user.path(), false).is_none(),
+            "no signal and no per-user data means genuine portable"
+        );
+        assert!(exe.path().join(PORTABLE_MARKER).exists(), "marker stays");
+        assert!(portable_db.exists(), "the portable database stays");
+    }
+
+    #[test]
+    fn uninstall_entry_matching_points_at_this_dir_only() {
+        let here = Path::new("C:\\Soft\\udm");
+        // InstallLocation names the directory itself (any case,
+        // trailing separator tolerated).
+        assert!(entry_points_at(
+            "UDM",
+            "UDM 0.5.3",
+            "c:\\soft\\udm\\",
+            "",
+            here
+        ));
+        // UninstallString names the uninstaller inside it, quoted.
+        assert!(entry_points_at(
+            "UDM",
+            "UDM 0.5.3",
+            "",
+            "\"C:\\Soft\\udm\\uninstall.exe\"",
+            here
+        ));
+        // A UDM entry for a DIFFERENT directory does not match.
+        assert!(!entry_points_at(
+            "UDM",
+            "UDM 0.5.3",
+            "C:\\Other\\udm",
+            "",
+            here
+        ));
+        // Another product pointing here is not a UDM entry.
+        assert!(!entry_points_at(
+            "OtherApp",
+            "OtherApp 1.0",
+            "C:\\Soft\\udm",
+            "",
+            here
+        ));
+        // No paths recorded at all: no match.
+        assert!(!entry_points_at("UDM", "UDM 0.5.3", "", "", here));
     }
 
     #[test]
