@@ -525,6 +525,7 @@ fn uninstall_entry_points_at(exe_dir: &Path) -> bool {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)]
 fn uninstall_entry_points_at_windows(exe_dir: &Path) -> bool {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
@@ -572,7 +573,7 @@ fn uninstall_entry_points_at_windows(exe_dir: &Path) -> bool {
 
     fn hive_has_entry(hive: HKEY, exe_dir: &Path) -> bool {
         let path = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall");
-        let mut root: HKEY = std::ptr::null_mut();
+        let mut root: HKEY = 0;
         let rc = unsafe { RegOpenKeyExW(hive, path.as_ptr(), 0, KEY_READ, &mut root) };
         if rc != 0 {
             return false;
@@ -603,7 +604,7 @@ fn uninstall_entry_points_at_windows(exe_dir: &Path) -> bool {
             let sub_path = wide(&format!(
                 "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{key_name}"
             ));
-            let mut sub: HKEY = std::ptr::null_mut();
+            let mut sub: HKEY = 0;
             let rc = unsafe { RegOpenKeyExW(hive, sub_path.as_ptr(), 0, KEY_READ, &mut sub) };
             if rc != 0 {
                 continue;
