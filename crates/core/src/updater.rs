@@ -77,7 +77,7 @@ impl Source {
     /// Raw `version.json` on this host's default branch.
     fn version_json_url(self) -> &'static str {
         match self {
-            Source::GitHub => "https://raw.githubusercontent.com/iamcino/udm/master/version.json",
+            Source::GitHub => "https://raw.githubusercontent.com/iamcino/udm/main/version.json",
             Source::GitLab => "https://gitlab.com/cino-group/udm/-/raw/main/version.json",
         }
     }
@@ -2545,17 +2545,34 @@ mod tests {
 
     #[test]
     fn discovery_urls_point_at_each_hosts_default_branch() {
-        // The public GitHub repo defaults to master, the public GitLab
-        // repo defaults to main (its only branch). A wrong branch here
-        // makes that host fail every discovery silently.
+        // Both public repos default to main since the post-cutover
+        // conversion (the GitHub repo master branch is gone). A wrong
+        // branch here makes that host fail every discovery silently.
         assert_eq!(
             Source::GitHub.version_json_url(),
-            "https://raw.githubusercontent.com/iamcino/udm/master/version.json"
+            "https://raw.githubusercontent.com/iamcino/udm/main/version.json"
         );
         assert_eq!(
             Source::GitLab.version_json_url(),
             "https://gitlab.com/cino-group/udm/-/raw/main/version.json"
         );
+    }
+
+    #[test]
+    fn discovery_feed_url_branch_segment_is_main() {
+        // Regression (post-cutover package unit 1): whatever else
+        // changes in these URLs, the branch path segment - the
+        // segment directly before version.json - stays "main" on
+        // both hosts, matching the converted public repos.
+        for source in [Source::GitHub, Source::GitLab] {
+            let url = source.version_json_url();
+            let segments: Vec<&str> = url.split('/').collect();
+            let pos = segments
+                .iter()
+                .position(|seg| *seg == "version.json")
+                .expect("feed URL ends in version.json");
+            assert_eq!(segments[pos - 1], "main", "feed URL: {url}");
+        }
     }
 
     #[test]
